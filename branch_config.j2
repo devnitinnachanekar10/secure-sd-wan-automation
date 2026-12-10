@@ -1,0 +1,56 @@
+# SD-WAN Branch Configuration for {{ branch.name }} (Site {{ branch.site_id }})
+# Policy: {{ branch.policy }} | Controller: {{ controller.host }}
+
+# 1. VRF & Routing Table Setup (Corporate vs. Guest Segmentation)
+ip link add {{ branch.segments.corp.vrf }} type vrf table {{ branch.segments.corp.table_id }}
+ip link set {{ branch.segments.corp.vrf }} up
+
+ip link add {{ branch.segments.guest.vrf }} type vrf table {{ branch.segments.guest.table_id }}
+ip link set {{ branch.segments.guest.vrf }} up
+
+ip link set {{ branch.segments.corp.lan_iface }} master {{ branch.segments.corp.vrf }} up
+ip addr add {{ branch.segments.corp.lan_ip }} dev {{ branch.segments.corp.lan_iface }}
+
+ip link set {{ branch.segments.guest.lan_iface }} master {{ branch.segments.guest.vrf }} up
+ip addr add {{ branch.segments.guest.lan_ip }} dev {{ branch.segments.guest.lan_iface }}
+
+# 2. Overlay Tunnel Interfaces (Mapped to WAN Transports)
+{% for t_name, t in branch.transports.items() %}
+ip addr add {{ t.ip }} dev {{ t.iface }}
+ip link set {{ t.iface }} up
+ip tunnel add tun-{{ t_name }} mode gre local {{ t.ip.split('/')[0] }} remote {{ hub.underlay_ips[t_name] }} ttl 255
+ip addr add {{ t.tunnel_local }} dev tun-{{ t_name }}
+ip link set tun-{{ t_name }} up
+{% endfor %}
+
+# 3. Stateful Firewall & Segmentation Enforcement (nftables)
+nft flush ruleset
+nft add table inet sdwan_fw
+nft add chain inet sdwan_fw forward { type filter hook forward priority 0 \; policy drop \; }
+
+# Allow established and related return traffic
+nft add rule inet sdwan_fw forward ct state established,related accept
+
+# Allow Corporate LAN traffic out to overlay tunnels
+nft add rule inet sdwan_fw forward ip saddr {{ branch.segments.corp.subnet }} oifname "tun-*" accept
+
+# Allow Guest LAN traffic out to non-MPLS/LTE WAN or tunnel, never into Corporate subnet
+{% if policy.apps.guest_web.isolate_from_corp %}
+nft add rule inet sdwan_fw forward ip saddr {{ branch.segments.guest.subnet }} ip daddr {{ branch.segments.corp.subnet }} drop
+nft add rule inet sdwan_fw forward ip saddr {{ branch.segments.corp.subnet }} ip daddr {{ branch.segments.guest.subnet }} drop
+{% endif %}
+nft add rule inet sdwan_fw forward ip saddr {{ branch.segments.guest.subnet }} oifname != "{{ branch.segments.corp.lan_iface }}" accept
+
+# 4. Persist Assigned Policy Metadata
+mkdir -p /etc/sdwan
+cat <<'EOF' > /etc/sdwan/assigned_policy.json
+{
+  "branch": "{{ branch.name }}",
+  "site_id": "{{ branch.site_id }}",
+  "policy_name": "{{ branch.policy }}",
+  "policy_version": "{{ controller.policy_version }}",
+  "max_latency_ms": {{ policy.max_latency_ms }},
+  "max_loss_pct": {{ policy.max_loss_pct }},
+  "preferred_order": {{ policy.priority_order | tojson }}
+}
+EOF
